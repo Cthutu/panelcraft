@@ -1129,11 +1129,11 @@ await panelcraft.deleteData('scores');</pre>
         let source = null;
         if (directive.startsWith("// @source")) {
           const prs = /^\/\/ @source github-authored-prs ([a-z0-9-]{1,39})$/i.exec(directive);
-          const branches = /^\/\/ @source local-git-branches(?: ([a-z0-9-]{1,39}))?$/i.exec(directive);
+          const branches = /^\/\/ @source local-git-branches(?: ([a-z0-9-]{1,39})(?: ([a-z0-9-]{1,39}))?)?$/i.exec(directive);
           if (!prs && !branches) throw Error("Unknown refresh source or invalid account");
           const response = await fetch(prs ? "/sources/github-authored-prs" : "/sources/local-git-branches", {
             method:"POST", headers:{"Content-Type":"application/json"},
-            body:JSON.stringify(prs ? {account:prs[1]} : {account:branches[1] || ""})
+            body:JSON.stringify(prs ? {account:prs[1]} : {account:branches[1] || "",profile:branches[2] || ""})
           });
           if (!response.ok) throw Error(await response.text());
           source = await response.json();

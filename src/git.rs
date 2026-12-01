@@ -24,6 +24,8 @@ type Failure = (StatusCode, String);
 pub struct SourceRequest {
     #[serde(default)]
     account: String,
+    #[serde(default)]
+    profile: String,
 }
 
 fn fail(code: StatusCode, message: impl Into<String>) -> Failure {
@@ -39,18 +41,24 @@ fn valid_account(account: &str) -> bool {
 }
 
 /// The configured repositories, from the environment or the file beside the database.
-fn configured_repos() -> Result<Vec<PathBuf>, Failure> {
-    if let Some(list) = std::env::var_os("PANELCRAFT_GIT_REPOS") {
-        return Ok(std::env::split_paths(&list)
-            .filter(|p| !p.as_os_str().is_empty())
-            .collect());
+fn configured_repos(profile: &str) -> Result<Vec<PathBuf>, Failure> {
+    if profile.is_empty() {
+        if let Some(list) = std::env::var_os("PANELCRAFT_GIT_REPOS") {
+            return Ok(std::env::split_paths(&list)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect());
+        }
     }
     let db = std::env::var("PANELCRAFT_DB").unwrap_or_else(|_| "data/panelcraft.db".into());
     let file = Path::new(&db)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
-        .join("git-repos.txt");
+        .join(if profile.is_empty() {
+            "git-repos.txt".to_string()
+        } else {
+            format!("git-repos-{profile}.txt")
+        });
     let text = std::fs::read_to_string(&file).map_err(|_| {
         fail(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -95,10 +103,11 @@ async fn run(
                 format!("Install {program} on the server"),
             )
         })?;
-    Ok(output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string()))
+    Ok(output.status.success().then(|| {
+        String::from_utf8_lossy(&output.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string()
+    }))
 }
 
 async fn git(dir: &Path, args: &[&str]) -> Result<Option<String>, Failure> {
@@ -149,7 +158,7 @@ fn slug_from_url(url: &str) -> Option<String> {
         .then(|| format!("{owner}/{name}"))
 }
 
-async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
+async fn collect(dir: &Path, account: &str, detailed: bool) -> Result<Value, Failure> {
     let repo = dir
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -157,10 +166,20 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
     if git(dir, &["rev-parse", "--git-dir"]).await?.is_none() {
         return Err(fail(StatusCode::BAD_REQUEST, "Not a git repository"));
     }
-    // We work from dev wherever it exists; otherwise the remote's default branch.
+    let remote_names = git(dir, &["remote"]).await?.unwrap_or_default();
+    let primary = ["origin", "hub", "agent"]
+        .into_iter()
+        .find(|r| remote_names.lines().any(|n| n == *r))
+        .or_else(|| remote_names.lines().next())
+        .unwrap_or("origin");
     let default = if git(
         dir,
-        &["rev-parse", "--verify", "-q", "refs/remotes/origin/dev"],
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("refs/remotes/{primary}/dev"),
+        ],
     )
     .await?
     .is_some()
@@ -169,15 +188,18 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
     } else {
         git(
             dir,
-            &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            &[
+                "symbolic-ref",
+                "--short",
+                &format!("refs/remotes/{primary}/HEAD"),
+            ],
         )
         .await?
-        .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
-        .or(git(dir, &["symbolic-ref", "--short", "HEAD"]).await?)
+        .and_then(|s| s.strip_prefix(&format!("{primary}/")).map(str::to_string))
         .unwrap_or_else(|| "main".into())
     };
     let roots: HashSet<&str> = [default.as_str(), "main", "master"].into();
-    let mut origin_default = format!("origin/{default}");
+    let mut origin_default = format!("{primary}/{default}");
     let current = git(dir, &["branch", "--show-current"])
         .await?
         .unwrap_or_default();
@@ -217,7 +239,7 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
         dir,
         &[
             "for-each-ref",
-            "refs/remotes/origin",
+            &format!("refs/remotes/{primary}"),
             "--format=%(refname:short) %(objectname)",
         ],
     )
@@ -226,7 +248,7 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
     .lines()
     .filter_map(|l| l.split_once(' '))
     .filter_map(|(r, sha)| {
-        r.strip_prefix("origin/")
+        r.strip_prefix(&format!("{primary}/"))
             .map(|n| (n.to_string(), sha.to_string()))
     })
     .filter(|(n, _)| n != "HEAD")
@@ -243,39 +265,35 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
 
     // The most relevant PR per head branch: an open one first, then the most recently updated.
     let mut prs: HashMap<String, Value> = HashMap::new();
-    let slug = git(dir, &["remote", "get-url", "origin"])
+    let slug = git(dir, &["remote", "get-url", primary])
         .await?
         .as_deref()
         .and_then(slug_from_url);
 
     if let Some(slug) = slug.as_ref().filter(|_| !account.is_empty()) {
-        let out = run(
-            "gh",
-            dir,
-            &[
-                "pr",
-                "list",
-                "-R",
-                slug,
-                "--state",
-                "all",
-                "--author",
-                account,
-                "--limit",
-                "300",
-                "--json",
-                "number,headRefName,baseRefName,state,isDraft,url,title,updatedAt",
-            ],
-            &[],
-            45,
-        )
-        .await?;
+        let limit = if detailed { "3000" } else { "300" };
+        let mut args = vec![
+            "pr",
+            "list",
+            "-R",
+            slug,
+            "--state",
+            "all",
+            "--limit",
+            limit,
+            "--json",
+            "number,headRefName,baseRefName,state,isDraft,url,title,updatedAt",
+        ];
+        if !detailed {
+            args.extend(["--author", account]);
+        }
+        let out = run("gh", dir, &args, &[], 45).await?;
         match out.and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok()) {
             Some(list) => {
-                if list.len() >= 300 {
+                if list.len() >= if detailed { 3000 } else { 300 } {
                     return Err(fail(
                         StatusCode::BAD_GATEWAY,
-                        "PR history reached the 300-result limit; keeping the previous snapshot",
+                        "PR history reached the result limit; keeping the previous snapshot",
                     ));
                 }
                 for pr in list {
@@ -310,7 +328,7 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
     let mut open_heads: Vec<(String, Value)> = prs
         .iter()
         .filter(|(head, p)| p["state"] == "OPEN" && remotes.contains_key(*head))
-        .map(|(head, p)| (format!("origin/{head}"), p["number"].clone()))
+        .map(|(head, p)| (format!("{primary}/{head}"), p["number"].clone()))
         .collect();
 
     open_heads.sort_by(|a, b| a.0.cmp(&b.0));
@@ -323,8 +341,8 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
             None => json!({"state":"none"}),
             Some(r) if r == sha => json!({"state":"match"}),
             Some(_) => {
-                let ahead = count(dir, &format!("origin/{name}..{name}")).await?;
-                let behind = count(dir, &format!("{name}..origin/{name}")).await?;
+                let ahead = count(dir, &format!("{primary}/{name}..{name}")).await?;
+                let behind = count(dir, &format!("{name}..{primary}/{name}")).await?;
                 let state = if behind == 0 {
                     "ahead"
                 } else if ahead == 0 {
@@ -399,11 +417,15 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
             if unique > 0 {
-                let containing = refs(dir, &["refs/remotes/origin", "--contains", name]).await?;
+                let containing = refs(
+                    dir,
+                    &[&format!("refs/remotes/{primary}"), "--contains", name],
+                )
+                .await?;
                 for (head, number) in &open_heads {
                     if containing.contains(head) {
                         covered_by.push(
-                            json!({"number": number, "head": head.trim_start_matches("origin/")}),
+                            json!({"number": number, "head": head.trim_start_matches(&format!("{primary}/"))}),
                         );
                     }
                 }
@@ -448,14 +470,188 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
             })),
         }));
     }
-    Ok(json!({
-        "repo": repo,
+    let mut result = json!({"repo":repo,"slug":slug,"default":default,"branches":branches});
+    if detailed {
+        result["snapshot"] = collect_snapshot(dir, &origin_default, &current, &prs).await?;
+    }
+    Ok(result)
+}
 
-        "slug": slug,
-        "default": default,
+/// Detailed, deduplicated local/remote refs and every worktree, including detached ones.
+/// No fetch, checkout, branch deletion or worktree mutation is performed.
+async fn collect_snapshot(
+    dir: &Path,
+    default_ref: &str,
+    current: &str,
+    prs: &HashMap<String, Value>,
+) -> Result<Value, Failure> {
+    let refs = git(dir, &["for-each-ref", "--sort=-committerdate",
+        "--format=%(refname)%00%(objectname:short)%00%(committerdate:iso-strict)%00%(subject)%00%(upstream:short)",
+        "refs/heads", "refs/remotes"]).await?.unwrap_or_default();
+    let mut branches: Vec<Value> = Vec::new();
+    let mut indices = HashMap::<String, usize>::new();
+    for line in refs.lines() {
+        let fields: Vec<_> = line.split('\0').collect();
+        if fields.len() != 5 {
+            continue;
+        }
+        let (name, remote) = if let Some(n) = fields[0].strip_prefix("refs/heads/") {
+            (n, None)
+        } else if let Some(r) = fields[0].strip_prefix("refs/remotes/") {
+            let Some((remote, name)) = r.split_once('/') else {
+                continue;
+            };
+            if name == "HEAD" {
+                continue;
+            }
+            (name, Some(remote))
+        } else {
+            continue;
+        };
+        let reference = fields[0];
+        let index = if let Some(index) = indices.get(name) {
+            *index
+        } else {
+            let unique = git(
+                dir,
+                &[
+                    "rev-list",
+                    "--count",
+                    "--right-only",
+                    "--cherry-pick",
+                    &format!("{default_ref}...{reference}"),
+                ],
+            )
+            .await?
+            .unwrap_or_default()
+            .parse::<u64>()
+            .map_err(|_| fail(StatusCode::BAD_GATEWAY, "Invalid Git commit count"))?;
+            let merged = git(
+                dir,
+                &["merge-base", "--is-ancestor", reference, default_ref],
+            )
+            .await?
+            .is_some();
+            let index = branches.len();
+            indices.insert(name.to_string(), index);
+            branches.push(json!({"name":name,"sha":fields[1],"date":fields[2],"subject":fields[3],
+                "unique_commits":unique,"behind_main":count(dir,&format!("{reference}..{default_ref}")).await?,
+                "merged":merged,"integrated":unique == 0,"local":null,"remotes":{},"pr":prs.get(name)}));
+            index
+        };
+        let b = &mut branches[index];
+        if let Some(remote) = remote {
+            b["remotes"][remote] = json!({"sha":fields[1],"date":fields[2],"subject":fields[3]});
+        } else {
+            // Always prefer the local head, even when the remote has a newer commit date.
+            let unique = git(
+                dir,
+                &[
+                    "rev-list",
+                    "--count",
+                    "--right-only",
+                    "--cherry-pick",
+                    &format!("{default_ref}...{reference}"),
+                ],
+            )
+            .await?
+            .unwrap_or_default()
+            .parse::<u64>()
+            .map_err(|_| fail(StatusCode::BAD_GATEWAY, "Invalid Git commit count"))?;
+            b["sha"] = json!(fields[1]);
+            b["date"] = json!(fields[2]);
+            b["subject"] = json!(fields[3]);
+            b["unique_commits"] = json!(unique);
+            b["integrated"] = json!(unique == 0);
+            b["behind_main"] = json!(count(dir, &format!("{reference}..{default_ref}")).await?);
+            b["merged"] = json!(
+                git(
+                    dir,
+                    &["merge-base", "--is-ancestor", reference, default_ref]
+                )
+                .await?
+                .is_some()
+            );
+            let tracking = if fields[4].is_empty() {
+                Value::Null
+            } else {
+                json!({"ahead":count(dir,&format!("{}..{reference}",fields[4])).await?,
+                    "behind":count(dir,&format!("{reference}..{}",fields[4])).await?})
+            };
+            b["local"] = json!({"current":name == current,"worktree":null,
+                "upstream":if fields[4].is_empty(){None}else{Some(fields[4])},"tracking":tracking});
+        }
+    }
+    let list = git(dir, &["worktree", "list", "--porcelain", "-z"])
+        .await?
+        .unwrap_or_default();
+    let mut worktrees = Vec::new();
+    for block in list.split("\0\0").filter(|b| !b.is_empty()) {
+        let fields: HashMap<&str, &str> = block
+            .split('\0')
+            .filter_map(|s| s.split_once(' '))
+            .collect();
+        let Some(path) = fields.get("worktree") else {
+            continue;
+        };
+        if fields.contains_key("prunable") {
+            continue;
+        }
+        let head = fields.get("HEAD").copied().unwrap_or_default();
+        let branch = fields
+            .get("branch")
+            .and_then(|b| b.strip_prefix("refs/heads/"));
+        let status = git(
+            Path::new(path),
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        )
+        .await?
+        .unwrap_or_default();
+        let (modified, untracked) = status_counts(&status);
+        if let Some(index) = branch.and_then(|b| indices.get(b)) {
+            branches[*index]["local"]["worktree"] = json!(path);
+        }
+        worktrees.push(
+            json!({"path":path,"head":head.chars().take(8).collect::<String>(),
+            "branch":branch,"modified":modified,"untracked":untracked,
+            "merged":git(dir,&["merge-base","--is-ancestor",head,default_ref]).await?.is_some()}),
+        );
+    }
+    branches.sort_by(|a, b| {
+        b["date"]
+            .as_str()
+            .cmp(&a["date"].as_str())
+            .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+    });
+    let default_sha = git(dir, &["rev-parse", "--short", default_ref])
+        .await?
+        .unwrap_or_default();
+    Ok(
+        json!({"repo":dir.file_name().unwrap_or_default().to_string_lossy(),
+        "default":default_ref,"default_sha":default_sha,"branches":branches,"worktrees":worktrees}),
+    )
+}
 
-        "branches": branches,
-    }))
+fn status_counts(status: &str) -> (usize, usize) {
+    let (mut modified, mut untracked) = (0, 0);
+    let mut entries = status.split('\0');
+    while let Some(entry) = entries.next() {
+        if entry.len() < 3 {
+            continue;
+        }
+        if entry.starts_with("?? ") {
+            untracked += 1;
+        } else {
+            modified += 1;
+        }
+        if entry.as_bytes()[..2]
+            .iter()
+            .any(|c| matches!(c, b'R' | b'C'))
+        {
+            entries.next();
+        }
+    }
+    (modified, untracked)
 }
 
 pub async fn local_branches(Json(request): Json<SourceRequest>) -> Result<Json<Value>, Failure> {
@@ -463,7 +659,12 @@ pub async fn local_branches(Json(request): Json<SourceRequest>) -> Result<Json<V
     if !account.is_empty() && !valid_account(&account) {
         return Err(fail(StatusCode::BAD_REQUEST, "Invalid GitHub account"));
     }
-    let repos = configured_repos()?;
+    let profile = request.profile;
+    if !profile.is_empty() && !valid_account(&profile) {
+        return Err(fail(StatusCode::BAD_REQUEST, "Invalid repository profile"));
+    }
+    let detailed = !profile.is_empty();
+    let repos = configured_repos(&profile)?;
     if repos.is_empty() {
         return Err(fail(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -489,7 +690,7 @@ pub async fn local_branches(Json(request): Json<SourceRequest>) -> Result<Json<V
     let mut jobs = JoinSet::new();
     for (index, dir) in repos.into_iter().enumerate() {
         let account = account.clone();
-        jobs.spawn(async move { collect(&dir, &account).await.map(|v| (index, v)) });
+        jobs.spawn(async move { collect(&dir, &account, detailed).await.map(|v| (index, v)) });
     }
     let mut results = Vec::new();
     while let Some(done) = jobs.join_next().await {
@@ -508,6 +709,109 @@ pub async fn local_branches(Json(request): Json<SourceRequest>) -> Result<Json<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn porcelain_counts_renames_and_untracked_paths() {
+        assert_eq!(
+            status_counts("R  new name\0old name\0?? extra file\0 M tracked\0"),
+            (2, 1)
+        );
+        assert!(!valid_account("../nerd"));
+    }
+
+    #[tokio::test]
+    async fn detailed_snapshot_handles_named_remotes_and_detached_worktrees() {
+        let root = std::env::temp_dir().join(format!("panelcraft-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = root.join("nerd");
+        let detached = root.join("detached worktree");
+        std::fs::create_dir(&repo).unwrap();
+        let cmd = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        cmd(&["init", "--initial-branch=main"]);
+        cmd(&["config", "user.name", "PanelCraft tests"]);
+        cmd(&["config", "user.email", "test@example.invalid"]);
+        std::fs::write(repo.join("tracked name"), "base").unwrap();
+        cmd(&["add", "."]);
+        cmd(&["commit", "-m", "base"]);
+        cmd(&["remote", "add", "hub", "git@github.com:Cthutu/nerd.git"]);
+        cmd(&["remote", "add", "agent", "git@github-agent:Cthutu/nerd.git"]);
+        cmd(&["update-ref", "refs/remotes/hub/main", "HEAD"]);
+        cmd(&["update-ref", "refs/remotes/agent/main", "HEAD"]);
+        cmd(&["update-ref", "refs/remotes/hub/remote-only", "HEAD"]);
+        cmd(&["checkout", "-b", "topic"]);
+        cmd(&["commit", "--allow-empty", "-m", "topic work"]);
+        cmd(&[
+            "worktree",
+            "add",
+            "--detach",
+            detached.to_str().unwrap(),
+            "main",
+        ]);
+        cmd(&["mv", "tracked name", "renamed file"]);
+        std::fs::write(repo.join("extra file"), "new").unwrap();
+        let before = git(&repo, &["status", "--porcelain=v1", "-z"])
+            .await
+            .unwrap();
+        let collected = collect(&repo, "", true).await.unwrap();
+        assert_eq!(collected["slug"], "Cthutu/nerd");
+        let snap = &collected["snapshot"];
+        assert_eq!(snap["default"], "hub/main");
+        let branches = snap["branches"].as_array().unwrap();
+        let main = branches.iter().find(|b| b["name"] == "main").unwrap();
+        assert_eq!(main["remotes"].as_object().unwrap().len(), 2);
+        let topic = branches.iter().find(|b| b["name"] == "topic").unwrap();
+        assert_eq!(topic["unique_commits"], 1);
+        assert_eq!(topic["subject"], "topic work");
+        assert_eq!(topic["local"]["current"], true);
+        assert!(!topic["local"]["worktree"].is_null());
+        assert!(
+            branches
+                .iter()
+                .any(|b| b["name"] == "remote-only" && b["local"].is_null())
+        );
+        let worktrees = snap["worktrees"].as_array().unwrap();
+        assert_eq!(worktrees.len(), 2);
+        assert!(
+            worktrees
+                .iter()
+                .any(|w| w["branch"].is_null() && w["merged"] == true)
+        );
+        assert!(
+            worktrees
+                .iter()
+                .any(|w| w["branch"] == "topic" && w["modified"] == 1 && w["untracked"] == 1)
+        );
+        assert_eq!(
+            before,
+            git(&repo, &["status", "--porcelain=v1", "-z"])
+                .await
+                .unwrap()
+        );
+        assert!(
+            collect(&repo, "", false)
+                .await
+                .unwrap()
+                .get("snapshot")
+                .is_none()
+        );
+        assert!(root.starts_with(std::env::temp_dir()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn slugs() {

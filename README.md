@@ -80,6 +80,18 @@ that author's PR metadata from the active GitHub CLI account. Git operations
 are read-only. Ahead/behind counts compare against the last locally fetched
 origin refs. A failed scan leaves the previous snapshot intact.
 
+A panel can select a separate repository profile with
+`// @source local-git-branches LOGIN PROFILE`. List its paths in
+`git-repos-PROFILE.txt` beside the database. Profile names use letters, digits
+and hyphens, with at most 39 characters. Profiles do not change the default
+repository list used by other panels. Each profile result adds `repo.snapshot`:
+deduplicated local and remote branches (commit metadata, integration, upstream
+tracking and PRs) and all worktrees (including detached heads and exact modified/
+untracked counts). Named remotes such as `hub` are supported. Profile PR matching
+includes all authors; LOGIN identifies the authenticated GitHub CLI account.
+The scan uses locally fetched refs and never fetches, merges, checks out or
+removes anything. See [the Nerd refresh script](examples/nerd-branches.js).
+
 The automatic layout balances four ordinary panels in a 2×2 grid on a wide
 screen. In the panel editor, a landscape hint favours width and a portrait
 hint favours height. Maximum width and height are optional pixel values.
