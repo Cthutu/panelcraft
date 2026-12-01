@@ -88,7 +88,9 @@ repository list used by other panels. Each profile result adds `repo.snapshot`:
 deduplicated local and remote branches (commit metadata, integration, upstream
 tracking and PRs) and all worktrees (including detached heads and exact modified/
 untracked counts). Named remotes such as `hub` are supported. Profile PR matching
-includes all authors; LOGIN identifies the authenticated GitHub CLI account.
+includes all authors; LOGIN selects that account's saved GitHub CLI credential
+for this request without switching the globally active account. Credentials stay
+on the server and are never passed to the script.
 The scan uses locally fetched refs and never fetches, merges, checks out or
 removes anything. See [the Nerd refresh script](examples/nerd-branches.js).
 

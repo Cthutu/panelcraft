@@ -158,7 +158,12 @@ fn slug_from_url(url: &str) -> Option<String> {
         .then(|| format!("{owner}/{name}"))
 }
 
-async fn collect(dir: &Path, account: &str, detailed: bool) -> Result<Value, Failure> {
+async fn collect(
+    dir: &Path,
+    account: &str,
+    detailed: bool,
+    token: Option<&str>,
+) -> Result<Value, Failure> {
     let repo = dir
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -287,7 +292,10 @@ async fn collect(dir: &Path, account: &str, detailed: bool) -> Result<Value, Fai
         if !detailed {
             args.extend(["--author", account]);
         }
-        let out = run("gh", dir, &args, &[], 45).await?;
+        let credentials = token
+            .map(|t| vec![("GH_TOKEN", t), ("GH_HOST", "github.com")])
+            .unwrap_or_default();
+        let out = run("gh", dir, &args, &credentials, 45).await?;
         match out.and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok()) {
             Some(list) => {
                 if list.len() >= if detailed { 3000 } else { 300 } {
@@ -671,26 +679,60 @@ pub async fn local_branches(Json(request): Json<SourceRequest>) -> Result<Json<V
             "No repositories configured",
         ));
     }
-    if !account.is_empty() {
+    // Select a saved credential per request. Do not change gh's globally active account:
+    // other panels and agents may be using a different one at the same time.
+    let token = if account.is_empty() {
+        None
+    } else {
+        Some(
+            run(
+                "gh",
+                Path::new("."),
+                &[
+                    "auth",
+                    "token",
+                    "--hostname",
+                    "github.com",
+                    "--user",
+                    &account,
+                ],
+                &[],
+                30,
+            )
+            .await?
+            .ok_or_else(|| {
+                fail(
+                    StatusCode::CONFLICT,
+                    format!("Sign in to gh as {account} to refresh PR metadata"),
+                )
+            })?,
+        )
+    };
+    if let Some(token) = token.as_deref() {
         let login = run(
             "gh",
             Path::new("."),
             &["api", "--hostname", "github.com", "user", "--jq", ".login"],
-            &[],
+            &[("GH_TOKEN", token), ("GH_HOST", "github.com")],
             30,
         )
         .await?;
         if !login.is_some_and(|s| s.eq_ignore_ascii_case(&account)) {
             return Err(fail(
                 StatusCode::CONFLICT,
-                format!("Sign in to gh as {account} to refresh PR metadata"),
+                format!("GitHub credential does not belong to {account}"),
             ));
         }
     }
     let mut jobs = JoinSet::new();
     for (index, dir) in repos.into_iter().enumerate() {
         let account = account.clone();
-        jobs.spawn(async move { collect(&dir, &account, detailed).await.map(|v| (index, v)) });
+        let token = token.clone();
+        jobs.spawn(async move {
+            collect(&dir, &account, detailed, token.as_deref())
+                .await
+                .map(|v| (index, v))
+        });
     }
     let mut results = Vec::new();
     while let Some(done) = jobs.join_next().await {
@@ -767,7 +809,7 @@ mod tests {
         let before = git(&repo, &["status", "--porcelain=v1", "-z"])
             .await
             .unwrap();
-        let collected = collect(&repo, "", true).await.unwrap();
+        let collected = collect(&repo, "", true, None).await.unwrap();
         assert_eq!(collected["slug"], "Cthutu/nerd");
         let snap = &collected["snapshot"];
         assert_eq!(snap["default"], "hub/main");
@@ -803,7 +845,7 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            collect(&repo, "", false)
+            collect(&repo, "", false, None)
                 .await
                 .unwrap()
                 .get("snapshot")

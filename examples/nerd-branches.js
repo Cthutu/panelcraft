@@ -1,5 +1,8 @@
-// @source local-git-branches rocket-matt nerd
+// @source local-git-branches Cthutu nerd
 // This named profile scans Nerd without changing other dashboards' repository lists.
+if (source.account?.toLowerCase() !== "cthutu") {
+  throw new Error("This panel must refresh using the Cthutu GitHub account.");
+}
 const repo = source.repos.find(r => r.slug?.toLowerCase() === "cthutu/nerd");
 const snapshot = repo?.snapshot;
 if (!snapshot?.default_sha || !Array.isArray(snapshot.branches) || !Array.isArray(snapshot.worktrees)) {
