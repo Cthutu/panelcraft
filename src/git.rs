@@ -5,7 +5,7 @@
 //! `PANELCRAFT_GIT_REPOS` (paths separated like PATH), or else `git-repos.txt` next to
 //! the database, one path per line (`#` starts a comment).
 //!
-//! Remote comparisons use the last locally fetched origin refs.
+//! Remote comparisons use locally fetched refs, preferring origin, then agent.
 use axum::{Json, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -136,7 +136,7 @@ async fn count(dir: &Path, range: &str) -> Result<u64, Failure> {
         .unwrap_or(0))
 }
 
-/// `owner/name` from the origin URL, for `gh pr list -R`.
+/// `owner/name` from the remote URL, for `gh pr list -R`.
 fn slug_from_url(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("https://github.com/")
@@ -149,6 +149,14 @@ fn slug_from_url(url: &str) -> Option<String> {
         .then(|| format!("{owner}/{name}"))
 }
 
+fn comparison_remote(names: &str) -> &'static str {
+    if !names.lines().any(|n| n == "origin") && names.lines().any(|n| n == "agent") {
+        "agent"
+    } else {
+        "origin"
+    }
+}
+
 async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
     let repo = dir
         .file_name()
@@ -157,10 +165,13 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
     if git(dir, &["rev-parse", "--git-dir"]).await?.is_none() {
         return Err(fail(StatusCode::BAD_REQUEST, "Not a git repository"));
     }
+    let remote_name = comparison_remote(&git(dir, &["remote"]).await?.unwrap_or_default());
+    let remote_refs = format!("refs/remotes/{remote_name}");
+    let prefix = format!("{remote_name}/");
     // We work from dev wherever it exists; otherwise the remote's default branch.
     let default = if git(
         dir,
-        &["rev-parse", "--verify", "-q", "refs/remotes/origin/dev"],
+        &["rev-parse", "--verify", "-q", &format!("{remote_refs}/dev")],
     )
     .await?
     .is_some()
@@ -169,15 +180,15 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
     } else {
         git(
             dir,
-            &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            &["symbolic-ref", "--short", &format!("{remote_refs}/HEAD")],
         )
         .await?
-        .and_then(|s| s.strip_prefix("origin/").map(str::to_string))
+        .and_then(|s| s.strip_prefix(&prefix).map(str::to_string))
         .or(git(dir, &["symbolic-ref", "--short", "HEAD"]).await?)
         .unwrap_or_else(|| "main".into())
     };
     let roots: HashSet<&str> = [default.as_str(), "main", "master"].into();
-    let mut origin_default = format!("origin/{default}");
+    let mut origin_default = format!("{prefix}{default}");
     let current = git(dir, &["branch", "--show-current"])
         .await?
         .unwrap_or_default();
@@ -217,7 +228,7 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
         dir,
         &[
             "for-each-ref",
-            "refs/remotes/origin",
+            &remote_refs,
             "--format=%(refname:short) %(objectname)",
         ],
     )
@@ -226,7 +237,7 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
     .lines()
     .filter_map(|l| l.split_once(' '))
     .filter_map(|(r, sha)| {
-        r.strip_prefix("origin/")
+        r.strip_prefix(&prefix)
             .map(|n| (n.to_string(), sha.to_string()))
     })
     .filter(|(n, _)| n != "HEAD")
@@ -243,7 +254,7 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
 
     // The most relevant PR per head branch: an open one first, then the most recently updated.
     let mut prs: HashMap<String, Value> = HashMap::new();
-    let slug = git(dir, &["remote", "get-url", "origin"])
+    let slug = git(dir, &["remote", "get-url", remote_name])
         .await?
         .as_deref()
         .and_then(slug_from_url);
@@ -310,7 +321,7 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
     let mut open_heads: Vec<(String, Value)> = prs
         .iter()
         .filter(|(head, p)| p["state"] == "OPEN" && remotes.contains_key(*head))
-        .map(|(head, p)| (format!("origin/{head}"), p["number"].clone()))
+        .map(|(head, p)| (format!("{prefix}{head}"), p["number"].clone()))
         .collect();
 
     open_heads.sort_by(|a, b| a.0.cmp(&b.0));
@@ -323,8 +334,8 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
             None => json!({"state":"none"}),
             Some(r) if r == sha => json!({"state":"match"}),
             Some(_) => {
-                let ahead = count(dir, &format!("origin/{name}..{name}")).await?;
-                let behind = count(dir, &format!("{name}..origin/{name}")).await?;
+                let ahead = count(dir, &format!("{prefix}{name}..{name}")).await?;
+                let behind = count(dir, &format!("{name}..{prefix}{name}")).await?;
                 let state = if behind == 0 {
                     "ahead"
                 } else if ahead == 0 {
@@ -399,11 +410,11 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
             if unique > 0 {
-                let containing = refs(dir, &["refs/remotes/origin", "--contains", name]).await?;
+                let containing = refs(dir, &[&remote_refs, "--contains", name]).await?;
                 for (head, number) in &open_heads {
                     if containing.contains(head) {
                         covered_by.push(
-                            json!({"number": number, "head": head.trim_start_matches("origin/")}),
+                            json!({"number": number, "head": head.strip_prefix(&prefix).unwrap_or(head)}),
                         );
                     }
                 }
@@ -450,6 +461,7 @@ async fn collect(dir: &Path, account: &str) -> Result<Value, Failure> {
     }
     Ok(json!({
         "repo": repo,
+        "remote_name": remote_name,
 
         "slug": slug,
         "default": default,
@@ -508,6 +520,13 @@ pub async fn local_branches(Json(request): Json<SourceRequest>) -> Result<Json<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_origin_then_agent() {
+        assert_eq!(comparison_remote("agent\nhub\nusb"), "agent");
+        assert_eq!(comparison_remote("agent\norigin"), "origin");
+        assert_eq!(comparison_remote("agent-other"), "origin");
+    }
 
     #[test]
     fn slugs() {

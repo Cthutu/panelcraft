@@ -78,7 +78,9 @@ blank lines and comments allowed). Alternatively, set `PANELCRAFT_GIT_REPOS`
 to a PATH-separated list. Append a GitHub login to the directive to include
 that author's PR metadata from the active GitHub CLI account. Git operations
 are read-only. Ahead/behind counts compare against the last locally fetched
-origin refs. A failed scan leaves the previous snapshot intact.
+origin refs, falling back to agent when agent is configured and origin is not.
+Use `repo.remote_name` for the comparison label. A failed scan leaves the
+previous snapshot intact.
 
 The grid uses the available window width and height. Its CSS defaults are
 400–1600 px wide and 240–1000 px tall per panel. On narrow screens panels
